@@ -1,0 +1,105 @@
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, downloadMediaMessage } = require('@whiskeysockets/baileys');
+const { Boom } = require('@hapi/boom');
+const express = require('express');
+const P = require('pino');
+const fs = require('fs');
+
+// --- Web Dashboard එක සඳහා Express Server එක ---
+const app = express();
+const PORT = process.env.PORT || 3000;
+app.get('/', (req, res) => {
+    res.send('<h1>WhatsApp Bot is Running!</h1><p>View Once & Anti-Delete Active. Check logs for Pairing Code.</p>');
+});
+app.listen(PORT, () => console.log(`Dashboard running on port ${PORT}`));
+
+// --- Anti-Delete සඳහා මැසේජ් ස්ටෝර් එක ---
+const msgStore = new Map();
+
+async function startBot() {
+    const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
+    
+    const sock = makeWASocket({
+        logger: P({ level: 'silent' }),
+        printQRInTerminal: false, // QR ඕෆ් කරලා තියෙන්නේ
+        auth: state,
+        browser: ["Ubuntu", "Chrome", "20.0.04"]
+    });
+
+    // --- Pairing Code එක ගන්නා කොටස ---
+    if (!sock.authState.creds.registered) {
+        // මෙතන ඔබේ වට්ස්ඇප් අංකය දාන්න (+ ලකුණ නැතුව, උදා: 94771234567)
+        const phoneNumber = "94779165104"; // <--- මෙතන ඔබේ අංකය වෙනස් කරන්න
+        setTimeout(async () => {
+            const code = await sock.requestPairingCode(phoneNumber);
+            console.log(`\n\n=========================================`);
+            console.log(`ඔබේ Pairing Code එක: ${code}`);
+            console.log(`=========================================\n\n`);
+            console.log(`මේ කේතය Render Logs වලින් බලාගෙන, WhatsApp -> Linked Devices -> Link with phone number වලින් ඇතුලත් කරන්න.`);
+        }, 3000);
+    }
+
+    sock.ev.on('creds.update', saveCreds);
+
+    sock.ev.on('connection.update', (update) => {
+        const { connection, lastDisconnect } = update;
+        if (connection === 'close') {
+            const shouldReconnect = (lastDisconnect.error instanceof Boom)?.output?.statusCode !== DisconnectReason.loggedOut;
+            if (shouldReconnect) startBot();
+        } else if (connection === 'open') {
+            console.log('✅ WhatsApp සම්බන්ධ විය!');
+        }
+    });
+
+    sock.ev.on('messages.upsert', async m => {
+        const msg = m.messages[0];
+        if (!msg.message) return;
+
+        // පණිවිඩය Anti-Delete සඳහා සේව් කරගැනීම
+        msgStore.set(msg.key.id, msg);
+
+        // --- View Once හඳුනාගැනීම සහ ඔබටම එවීම ---
+        if (msg.message.viewOnceMessageV2 || msg.message.viewOnceMessage) {
+            const viewOnce = msg.message.viewOnceMessageV2 || msg.message.viewOnceMessage;
+            try {
+                const buffer = await downloadMediaMessage(
+                    { message: viewOnce.message, key: msg.key },
+                    'buffer',
+                    { },
+                    { logger: P({ level: 'silent' }), reuploadRequest: sock.updateMediaMessage }
+                );
+                
+                const myJid = sock.user.id.split(':')[0] + '@s.whatsapp.net';
+                await sock.sendMessage(myJid, { 
+                    image: buffer, 
+                    caption: '🔓 *View Once එක සාර්ථකව සේව් කරගන්නා ලදී!*' 
+                });
+            } catch (error) {
+                console.log('View once error:', error);
+            }
+        }
+    });
+
+    // --- Anti-Delete (මකා දැමූ පණිවිඩ නැවත එවීම) ---
+    sock.ev.on('messages.update', async updates => {
+        for (const update of updates) {
+            if (update.update.message === null) { // පණිවිඩය මකා දැමූ විට
+                const deletedMsg = msgStore.get(update.key.id);
+                if (deletedMsg) {
+                    const sender = update.key.remoteJid;
+                    let textMsg = "🚫 *Anti-Delete:* ඔබ මකා දැමූ පණිවිඩය:\n\n";
+                    
+                    if (deletedMsg.message.conversation) {
+                        textMsg += deletedMsg.message.conversation;
+                    } else if (deletedMsg.message.extendedTextMessage) {
+                        textMsg += deletedMsg.message.extendedTextMessage.text;
+                    } else {
+                        textMsg += "මකා දැමූ මාධ්‍ය පණිවිඩයක් (Media Message)";
+                    }
+                    await sock.sendMessage(sender, { text: textMsg });
+                }
+            }
+        }
+    });
+}
+
+startBot();
